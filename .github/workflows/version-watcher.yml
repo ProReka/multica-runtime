@@ -13,7 +13,7 @@ permissions:
 jobs:
   check-versions:
     name: Check latest tool releases
-    runs-on: [self-hosted, linux, x64, ec2-spot]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 

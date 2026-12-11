@@ -160,7 +160,7 @@ test_php_versions() {
         switch-php use 8.2 --here >/dev/null && echo "here=$(v)"
         rm .php-version && echo 8.3 > /tmp/p/.php-version && echo "parent=$(v)"
         echo "env=$(MULTICA_PHP_VERSION=8.2 v)"
-        echo "composer=$(composer --version 2>/dev/null | grep -o "PHP version [0-9]*\.[0-9]*")"
+        echo "composer=$(composer --version 2>&1 | grep -o "PHP version [0-9]*\.[0-9]*")"
     ' 2>&1)" || { fail "php versions"; printf '%s\n' "$out" | sed 's/^/        /' >&2; return; }
     if grep -qx 'default=8.4' <<<"$out" && grep -qx 'here=8.2' <<<"$out" \
         && grep -qx 'parent=8.3' <<<"$out" && grep -qx 'env=8.2' <<<"$out" \

@@ -34,7 +34,7 @@ commands_for() {
         base)       printf '%s\n' claude opencode codex multica gh node npm python3 git jq chromium dig uv uvx ;;
         node)       printf '%s\n' pnpm yarn tsc playwright vitest eslint prettier serve ;;
         python)     printf '%s\n' poetry ruff mypy pytest ;;
-        php)        printf '%s\n' php composer laravel mariadbd psql redis-server ;;
+        php)        printf '%s\n' php php8.2 php8.3 php8.4 switch-php db-info composer laravel mariadbd psql redis-server ;;
         go)         printf '%s\n' go golangci-lint ;;
         flutter)    printf '%s\n' flutter dart java sdkmanager ;;
         devops)     printf '%s\n' terraform aws kubectl helm docker yq wrangler ;;
@@ -148,6 +148,30 @@ test_codex() {
     fi
 }
 
+# Per-workspace PHP selection: default, .php-version, env override, and
+# composer following the selected PHP.
+test_php_versions() {
+    local image="$1" out
+    out="$(docker run --rm --entrypoint bash "$image" -c '
+        set -e
+        v() { php -r "echo PHP_MAJOR_VERSION, \".\", PHP_MINOR_VERSION, \"\\n\";"; }
+        mkdir -p /tmp/p/sub && cd /tmp/p/sub
+        echo "default=$(v)"
+        switch-php use 8.2 --here >/dev/null && echo "here=$(v)"
+        rm .php-version && echo 8.3 > /tmp/p/.php-version && echo "parent=$(v)"
+        echo "env=$(MULTICA_PHP_VERSION=8.2 v)"
+        echo "composer=$(composer --version 2>&1 | grep -o "PHP version [0-9]*\.[0-9]*")"
+    ' 2>&1)" || { fail "php versions"; printf '%s\n' "$out" | sed 's/^/        /' >&2; return; }
+    if grep -qx 'default=8.4' <<<"$out" && grep -qx 'here=8.2' <<<"$out" \
+        && grep -qx 'parent=8.3' <<<"$out" && grep -qx 'env=8.2' <<<"$out" \
+        && grep -qx 'composer=PHP version 8.3' <<<"$out"; then
+        pass "php per-workspace version switch"
+    else
+        fail "php per-workspace version switch (unexpected output)"
+        printf '%s\n' "$out" | sed 's/^/        /' >&2
+    fi
+}
+
 # Variants whose variant-entrypoint has side effects better exercised by their
 # own test (embedded databases, Xvfb/MCP). They still get the binary check.
 skip_entrypoint() {
@@ -171,6 +195,9 @@ for variant in "${VARIANTS[@]}"; do
     fi
     if [ "$variant" = base ]; then
         test_codex "$variant" "$image"
+    fi
+    if [ "$variant" = php ]; then
+        test_php_versions "$image"
     fi
 done
 

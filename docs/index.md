@@ -39,7 +39,7 @@ These images put each stack in a container that:
 | `:base` | Node 26 LTS, Python 3, git/gh, Chromium, build tools, Claude Code, OpenCode, Codex CLI, Multica CLI |
 | `:node` | pnpm, yarn, TypeScript, Playwright, vitest, eslint, prettier |
 | `:python` | uv, Poetry, ruff, mypy, pytest, C headers |
-| `:php` | PHP 8.4, Composer, Laravel, MariaDB + PostgreSQL + Redis inside the container |
+| `:php` | PHP 8.2/8.3/8.4, Composer, Laravel, MariaDB + PostgreSQL + Redis inside the container |
 | `:go` | Go toolchain, golangci-lint |
 | `:flutter` | Flutter, Android SDK, JDK 21, Gradle |
 | `:devops` | Terraform, AWS CLI, kubectl, Helm, Docker CLI, Wrangler, yq |

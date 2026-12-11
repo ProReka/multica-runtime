@@ -13,7 +13,7 @@ ghcr.io/proreka/multica-runtime:<variant>
 | `python` | Poetry, ruff, mypy, pytest | Python services, data work | amd64, arm64 |
 | `php` | PHP 8.2/8.3/8.4, Composer, Laravel, MariaDB, PostgreSQL, Redis | Laravel/Symfony | amd64, arm64 |
 | `go` | Go, golangci-lint | Go services, CLIs | amd64, arm64 |
-| `flutter` | Flutter, Android SDK, JDK 21, Gradle | mobile and Flutter web | **amd64 only** |
+| `flutter` | Flutter (several versions) + FVM, Android SDK, JDK 21, Gradle | mobile and Flutter web | **amd64 only** |
 | `devops` | Terraform, AWS CLI, kubectl, Helm, Docker CLI, Wrangler, yq | infrastructure work | amd64, arm64 |
 | `qa` | Playwright + MCP, axe-core, newman, k6, pytest | E2E, API, load, accessibility | amd64, arm64 |
 | `design` | ImageMagick, librsvg, ghostscript, Playwright, Penpot MCP | UI assets, Penpot automation | amd64, arm64 |
@@ -94,6 +94,25 @@ runner home. `golangci-lint` is pinned and checksum-verified.
 Flutter stable plus the Android toolchain: JDK 21, Android SDK platform/build
 tools, Gradle defaults tuned for containers. `flutter test`, `flutter build web`
 and `flutter build apk` work.
+
+Several SDKs are prebaked in `/opt/flutter-<version>` (`FLUTTER_VERSION` is the
+default, `FLUTTER_EXTRA_VERSIONS` the rest). `flutter` and `dart` pick the SDK
+on every call, so concurrent tasks in other workspaces are unaffected:
+
+1. `MULTICA_FLUTTER_VERSION`, if set;
+2. the nearest `.fvm/flutter_sdk` (from `fvm use`), `.flutter-version` or
+   `.fvmrc`, walking up from the current directory;
+3. the default SDK.
+
+A requested version that is not prebaked is looked up in the FVM cache
+(`~/fvm/versions`). `switch-flutter use <version>` installs it there with FVM
+when needed (network, about 1.5 GB) and writes `.flutter-version`.
+
+```bash
+switch-flutter              # active version, default, prebaked and cached SDKs
+switch-flutter use 3.41.9   # write .flutter-version at the repository root
+fvm use 3.35.0              # the usual FVM workflow also works
+```
 
 **amd64 only.** Google's Android build tools are x86_64 binaries, and the arm64
 image deliberately skips the Android SDK (Flutter web/Linux still work). On Apple

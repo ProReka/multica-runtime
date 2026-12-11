@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `flutter` variant: several Flutter SDKs side by side in `/opt/flutter-<ver>`
+  (`FLUTTER_VERSION` default plus `FLUTTER_EXTRA_VERSIONS`, now 3.41.9), FVM
+  (checksum-verified release binary) and `switch-flutter`. `flutter`/`dart`
+  resolve the SDK per call from `MULTICA_FLUTTER_VERSION`, `.fvm/flutter_sdk`,
+  `.flutter-version` or `.fvmrc`, falling back to the FVM cache for versions
+  that are not prebaked.
 - `php` variant: PHP 8.2 and 8.3 next to 8.4 (packages.sury.org), each with its
   own security floor in `PHP_MIN_VERSIONS`. `php` resolves the version per call
   from `MULTICA_PHP_VERSION` or the nearest `.php-version`, so projects whose

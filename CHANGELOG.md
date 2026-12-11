@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `php` variant: PHP 8.2 and 8.3 next to 8.4 (packages.sury.org), each with its
+  own security floor in `PHP_MIN_VERSIONS`. `php` resolves the version per call
+  from `MULTICA_PHP_VERSION` or the nearest `.php-version`, so projects whose
+  `composer.lock` still pins packages below 8.4 work. New `switch-php` and
+  `db-info` helpers. `PHP_VERSION`/`PHP_MIN_VERSION` are replaced by
+  `PHP_MIN_VERSIONS` and `PHP_DEFAULT`.
+
 ### Fixed
 
 - Set a fallback global Git identity at start when `GIT_AUTHOR_NAME` /

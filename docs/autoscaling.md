@@ -52,6 +52,12 @@ AUTOSCALER_TASK_LIMIT=20                # tasks fetched per agent
 # ECS only
 AUTOSCALER_ECS_CLUSTER=multica
 
+# Stuck detection and metrics (see below)
+AUTOSCALER_STUCK_AFTER=900              # 0 disables
+AUTOSCALER_ZOMBIE_RECYCLE=0             # 1 = redeploy a stuck role
+AUTOSCALER_METRICS=0                    # 1 = publish CloudWatch metrics
+AUTOSCALER_METRIC_NAMESPACE=multica/autoscaler
+
 # Credentials
 MULTICA_TOKEN=...
 MULTICA_SERVER_URL=...                  # optional
@@ -91,6 +97,38 @@ Every tick also reads the **live** `desiredCount` (`ecs:DescribeServices` or
 `docker service inspect`) instead of trusting memory, so a manual
 `update-service`, a Terraform change, or state from a previous autoscaler run
 self-heals on the next tick.
+
+## Stuck detection
+
+A runtime can be up — container healthy, `desiredCount` 1 — and still never
+claim work, for example when an agent is bound to a stale runtime registration.
+A container healthcheck cannot see that.
+
+For every role with at least one replica, the autoscaler fingerprints the set of
+unclaimed tasks (`queued`, `pending`, `dispatched`). When the same non-empty set
+is seen for `AUTOSCALER_STUCK_AFTER` seconds, the role is logged as `STUCK`. Any
+claim or new arrival restarts the clock. `running` tasks are ignored: a healthy
+long task does not change status for an hour.
+
+With `AUTOSCALER_ZOMBIE_RECYCLE=1` the autoscaler also forces a new deployment
+of the stuck service (`ecs update-service --force-new-deployment` or
+`docker service update --force`). That interrupts whatever the worker holds and
+does not help when the cause is a stale binding, so it is off by default.
+
+## Metrics (CloudWatch)
+
+With `AUTOSCALER_METRICS=1`, every tick sends one `put-metric-data` call to
+`AUTOSCALER_METRIC_NAMESPACE`:
+
+| Metric | Dimension | Unit | Meaning |
+|---|---|---|---|
+| `PendingTasks` | `Role` = service | Count | non-terminal tasks for the role |
+| `StuckSeconds` | `Role` = service | Seconds | how long the unclaimed set has not changed |
+| `Heartbeat` | none | Count | 1 per tick |
+
+Alarm on `StuckSeconds >= AUTOSCALER_STUCK_AFTER` per role, and on
+`Heartbeat < 1` over 5 minutes with `treat_missing_data = breaching` so the
+autoscaler dying is noticed too. The task role needs `cloudwatch:PutMetricData`.
 
 ## Running it
 
@@ -134,7 +172,8 @@ after changing `AUTOSCALER_RUNTIMES`.
 
 ### ECS
 
-The autoscaler task role needs exactly two actions on the runtime services:
+The autoscaler task role needs two actions on the runtime services, plus
+`cloudwatch:PutMetricData` when `AUTOSCALER_METRICS=1`:
 
 ```json
 {

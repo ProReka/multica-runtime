@@ -43,6 +43,18 @@ Scale-down guards
    while the agent CLI is still streaming results; killing the runtime then
    loses work.
 
+Stuck detection
+---------------
+A runtime can be up (container healthy, desiredCount 1) and still never claim
+work, e.g. after an agent got bound to a stale runtime registration. The
+healthcheck cannot see that. So for every role with replicas >= 1, the
+autoscaler fingerprints the set of unclaimed tasks (queued/pending/dispatched).
+When that set stays non-empty and unchanged for AUTOSCALER_STUCK_AFTER seconds,
+the role is logged as STUCK. `running` tasks are not counted: a healthy long
+task does not change status for an hour. With AUTOSCALER_ZOMBIE_RECYCLE=1 the
+autoscaler also forces a new deployment of that service; that cuts whatever the
+worker is doing, so it is opt-in.
+
 Configuration
 -------------
     AUTOSCALER_PLATFORM             ecs | swarm               (required)
@@ -53,6 +65,10 @@ Configuration
     AUTOSCALER_SCALEDOWN_GRACE      seconds                   (default 120)
     AUTOSCALER_TASK_LIMIT           tasks fetched per agent   (default 20)
     AUTOSCALER_ECS_CLUSTER          ECS cluster               (required for ecs)
+    AUTOSCALER_STUCK_AFTER          seconds; 0 disables       (default 900)
+    AUTOSCALER_ZOMBIE_RECYCLE       1 = redeploy a stuck role (default 0)
+    AUTOSCALER_METRICS              1 = CloudWatch metrics    (default 0)
+    AUTOSCALER_METRIC_NAMESPACE     CloudWatch namespace      (default multica/autoscaler)
     MULTICA_TOKEN                   Multica personal token    (required)
     MULTICA_SERVER_URL              self-hosted Multica       (optional)
     MULTICA_WORKSPACE               CLI default workspace     (optional)
@@ -92,6 +108,9 @@ from typing import Any, Iterable
 NON_TERMINAL = {"queued", "dispatched", "running", "pending", "in_progress", "claimed"}
 # Task statuses that mean the agent CLI is executing right now.
 ACTIVE_STATUSES = {"running", "in_progress", "claimed"}
+# Task statuses no daemon has claimed yet. A live daemon takes these within
+# seconds, so a set that never changes means the runtime is not taking work.
+UNCLAIMED_STATUSES = {"queued", "pending", "dispatched"}
 
 DEFAULT_HEALTH_FILE = "/tmp/multica-autoscaler.heartbeat"
 CLI_TIMEOUT = 60
@@ -179,6 +198,10 @@ class Settings:
     dry_run: bool
     once: bool
     health_file: str
+    stuck_after: int = 0
+    zombie_recycle: bool = False
+    metrics: bool = False
+    metric_namespace: str = "multica/autoscaler"
 
 
 def load_runtimes(raw: str | None) -> list[Role] | None:
@@ -233,6 +256,10 @@ def load_settings(args: argparse.Namespace) -> Settings:
         dry_run=bool(args.dry_run) or env_bool("AUTOSCALER_DRY_RUN"),
         once=bool(args.once) or env_bool("AUTOSCALER_ONCE"),
         health_file=env("AUTOSCALER_HEALTH_FILE", DEFAULT_HEALTH_FILE) or DEFAULT_HEALTH_FILE,
+        stuck_after=max(0, env_int("AUTOSCALER_STUCK_AFTER", 900)),
+        zombie_recycle=env_bool("AUTOSCALER_ZOMBIE_RECYCLE"),
+        metrics=env_bool("AUTOSCALER_METRICS"),
+        metric_namespace=env("AUTOSCALER_METRIC_NAMESPACE", "multica/autoscaler") or "multica/autoscaler",
     )
 
 
@@ -292,8 +319,8 @@ def runtime_id_for_daemon(
     return candidates[0]
 
 
-def agent_task_counts(agent_id: str, limit: int) -> tuple[int, bool]:
-    """(non-terminal count, has-actively-running-task) for one agent."""
+def agent_task_counts(agent_id: str, limit: int) -> tuple[int, bool, list[str]]:
+    """(non-terminal count, has-actively-running-task, unclaimed ids) for one agent."""
     data = run_json(["multica", "agent", "tasks", agent_id, "--output", "json"])
     tasks = as_list(data, "tasks")
     if limit > 0:
@@ -306,31 +333,37 @@ def agent_task_counts(agent_id: str, limit: int) -> tuple[int, bool]:
         str(task.get("status", "")).lower() in ACTIVE_STATUSES
         for task in tasks
     )
-    return pending, running
+    unclaimed = [
+        str(task.get("id")) for task in tasks
+        if str(task.get("status", "")).lower() in UNCLAIMED_STATUSES
+    ]
+    return pending, running, unclaimed
 
 
 def role_state(
     role: Role,
     by_runtime: dict[str, list[dict[str, Any]]],
     limit: int,
-) -> tuple[int, bool]:
-    """(pending, running) across the agents bound to this role's runtime."""
+) -> tuple[int, bool, str]:
+    """(pending, running, unclaimed fingerprint) across this role's agents."""
     runtime_id = runtime_id_for_daemon(role.daemon_id, by_runtime)
     if runtime_id is None:
         # The role has never registered, so nothing can be routed to it yet.
         # Zero is the only truthful answer; the first task will appear once the
         # runtime exists.
-        return 0, False
+        return 0, False, ""
     pending = 0
     running = False
+    unclaimed: list[str] = []
     for agent in by_runtime.get(runtime_id, []):
         agent_id = agent.get("id")
         if not agent_id:
             continue
-        agent_pending, agent_running = agent_task_counts(str(agent_id), limit)
+        agent_pending, agent_running, agent_unclaimed = agent_task_counts(str(agent_id), limit)
         pending += agent_pending
         running = running or agent_running
-    return pending, running
+        unclaimed += agent_unclaimed
+    return pending, running, ",".join(sorted(unclaimed))
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +395,46 @@ def scale_down_blocked(
     return None
 
 
+def track_stuck(
+    *,
+    now: float,
+    since: float | None,
+    last_fingerprint: str,
+    fingerprint: str,
+    replicas: int,
+) -> tuple[float | None, int]:
+    """Advance the stuck clock; return (new since, seconds stuck).
+
+    The clock runs only while a worker should be up and the same non-empty set
+    of unclaimed tasks is seen tick after tick. Any claim or new arrival
+    changes the fingerprint and restarts it.
+    """
+    if replicas < 1 or not fingerprint:
+        return None, 0
+    if since is None or fingerprint != last_fingerprint:
+        return now, 0
+    return since, int(now - since)
+
+
+def metric_data(rows: list[tuple[str, str, str, float]]) -> list[dict[str, Any]]:
+    """CloudWatch MetricData: one entry per (role, name, unit, value) + Heartbeat.
+
+    Heartbeat has no dimension so one alarm with treat_missing_data=breaching
+    also catches the autoscaler itself dying.
+    """
+    data: list[dict[str, Any]] = [
+        {
+            "MetricName": name,
+            "Dimensions": [{"Name": "Role", "Value": role}],
+            "Value": float(value),
+            "Unit": unit,
+        }
+        for role, name, unit, value in rows
+    ]
+    data.append({"MetricName": "Heartbeat", "Value": 1.0, "Unit": "Count"})
+    return data
+
+
 # ---------------------------------------------------------------------------
 # Platform adapters
 # ---------------------------------------------------------------------------
@@ -386,6 +459,43 @@ def scale_service(settings: Settings, service: str, replicas: int) -> bool:
         log(f"WARN: swarm scale {service}={replicas} failed: {result.stderr.strip()}")
         return False
     return True
+
+
+def recycle_service(settings: Settings, service: str) -> bool:
+    """Replace a running-but-wedged worker with a fresh one."""
+    if settings.dry_run:
+        log(f"[dry-run] would force a new deployment of {service}")
+        return True
+    if settings.platform == "ecs":
+        cmd = [
+            "aws", "ecs", "update-service",
+            "--cluster", env("AUTOSCALER_ECS_CLUSTER") or "",
+            "--service", service, "--force-new-deployment",
+        ]
+    else:
+        cmd = ["docker", "service", "update", "--detach", "--force", service]
+    result = run(cmd)
+    if result.returncode != 0:
+        log(f"WARN: recycle {service} failed: {result.stderr.strip()}")
+        return False
+    return True
+
+
+def publish_metrics(settings: Settings, rows: list[tuple[str, str, str, float]]) -> None:
+    """One put-metric-data call per tick, so API calls stay flat as roles grow."""
+    if not settings.metrics:
+        return
+    payload = json.dumps(metric_data(rows))
+    if settings.dry_run:
+        log(f"[dry-run] would put-metric-data {settings.metric_namespace}: {payload}")
+        return
+    result = run([
+        "aws", "cloudwatch", "put-metric-data",
+        "--namespace", settings.metric_namespace,
+        "--metric-data", payload,
+    ])
+    if result.returncode != 0:
+        log(f"WARN: put-metric-data failed: {result.stderr.strip()}")
 
 
 def live_replicas(settings: Settings, service: str) -> int | None:
@@ -433,6 +543,8 @@ class RoleRuntimeState:
     last_scaledown: float = 0.0
     zero_since: float | None = None
     scaled: int = 0
+    stuck_since: float | None = None
+    unclaimed: str = ""
 
 
 def heartbeat(settings: Settings, info: dict[str, Any] | None = None) -> None:
@@ -488,18 +600,41 @@ def run_tick(
     now = time.time()
     by_runtime = agents_by_runtime()
     summary: dict[str, int] = {}
+    rows: list[tuple[str, str, str, float]] = []
 
     for role in roles:
         service = role.service
         role_state_entry = state[service]
 
-        pending, running = role_state(role, by_runtime, settings.task_limit)
+        pending, running, unclaimed = role_state(role, by_runtime, settings.task_limit)
         want = wanted_replicas(pending)
 
         live = live_replicas(settings, service)
         if live is not None:
             role_state_entry.current = live
         current = role_state_entry.current
+
+        stuck_for = 0
+        if settings.stuck_after > 0:
+            role_state_entry.stuck_since, stuck_for = track_stuck(
+                now=now,
+                since=role_state_entry.stuck_since,
+                last_fingerprint=role_state_entry.unclaimed,
+                fingerprint=unclaimed,
+                replicas=current,
+            )
+            role_state_entry.unclaimed = unclaimed
+        rows.append((service, "PendingTasks", "Count", pending))
+        rows.append((service, "StuckSeconds", "Seconds", stuck_for))
+        if settings.stuck_after > 0 and stuck_for >= settings.stuck_after:
+            count = len(unclaimed.split(","))
+            log(f"[{service}] STUCK {stuck_for}s: {count} unclaimed task(s) while replicas={current}"
+                " — runtime is up but not taking work")
+            if settings.zombie_recycle and recycle_service(settings, service):
+                log(f"[{service}] recycled (force new deployment)")
+                role_state_entry.stuck_since = None
+                role_state_entry.unclaimed = ""
+                role_state_entry.last_scaledown = now
 
         if pending > 0:
             role_state_entry.zero_since = None
@@ -538,6 +673,7 @@ def run_tick(
             role_state_entry.current = want
             role_state_entry.scaled += 1
 
+    publish_metrics(settings, rows)
     heartbeat(settings, {"roles": {k: v for k, v in summary.items()}})
     return summary
 
@@ -548,6 +684,8 @@ def run_per_role(settings: Settings, roles: list[Role], stopper: Stopper) -> int
         + ", ".join(f"{role.daemon_id}→{role.service}" for role in roles)
         + f" | interval={settings.interval}s cooldown={settings.cooldown}s"
         + f" grace={settings.grace}s dry_run={int(settings.dry_run)}"
+        + f" stuck_after={settings.stuck_after}s recycle={int(settings.zombie_recycle)}"
+        + f" metrics={int(settings.metrics)}"
     )
     state = {
         role.service: RoleRuntimeState(last_scaledown=time.time())

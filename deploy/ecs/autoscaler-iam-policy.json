@@ -9,6 +9,19 @@
         "ecs:UpdateService"
       ],
       "Resource": "arn:aws:ecs:__REGION__:__ACCOUNT_ID__:service/__ECS_CLUSTER__/*"
+    },
+    {
+      "Sid": "PublishAutoscalerMetrics",
+      "Effect": "Allow",
+      "Action": [
+        "cloudwatch:PutMetricData"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "cloudwatch:namespace": "multica/autoscaler"
+        }
+      }
     }
   ]
 }

@@ -66,6 +66,49 @@ class ScaleDownGuardTests(unittest.TestCase):
         self.assertIsNone(self.call(zero_since=1_000.0, grace=0))
 
 
+class StuckTrackerTests(unittest.TestCase):
+    def call(self, **overrides):
+        values = {
+            "now": 1_000.0,
+            "since": 100.0,
+            "last_fingerprint": "t1,t2",
+            "fingerprint": "t1,t2",
+            "replicas": 1,
+        }
+        values.update(overrides)
+        return a.track_stuck(**values)
+
+    def test_same_unclaimed_set_counts_up(self) -> None:
+        self.assertEqual(self.call(), (100.0, 900))
+
+    def test_claim_or_arrival_restarts_clock(self) -> None:
+        self.assertEqual(self.call(fingerprint="t2"), (1_000.0, 0))
+
+    def test_first_sighting_starts_clock(self) -> None:
+        self.assertEqual(self.call(since=None, last_fingerprint=""), (1_000.0, 0))
+
+    def test_no_unclaimed_work_is_not_stuck(self) -> None:
+        self.assertEqual(self.call(fingerprint=""), (None, 0))
+
+    def test_scaled_to_zero_is_not_stuck(self) -> None:
+        self.assertEqual(self.call(replicas=0), (None, 0))
+
+
+class MetricDataTests(unittest.TestCase):
+    def test_role_dimension_and_heartbeat(self) -> None:
+        data = a.metric_data([("svc-a", "StuckSeconds", "Seconds", 42)])
+        self.assertEqual(data[0], {
+            "MetricName": "StuckSeconds",
+            "Dimensions": [{"Name": "Role", "Value": "svc-a"}],
+            "Value": 42.0,
+            "Unit": "Seconds",
+        })
+        self.assertEqual(data[-1], {"MetricName": "Heartbeat", "Value": 1.0, "Unit": "Count"})
+
+    def test_heartbeat_even_without_roles(self) -> None:
+        self.assertEqual([d["MetricName"] for d in a.metric_data([])], ["Heartbeat"])
+
+
 class LoadRuntimesTests(unittest.TestCase):
     def test_parses_inline_json(self) -> None:
         roles = a.load_runtimes(

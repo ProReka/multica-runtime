@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `composer.lock` still pins packages below 8.4 work. New `switch-php` and
   `db-info` helpers. `PHP_VERSION`/`PHP_MIN_VERSION` are replaced by
   `PHP_MIN_VERSIONS` and `PHP_DEFAULT`.
+- Autoscaler stuck detection: a role whose unclaimed tasks stay unchanged for
+  `AUTOSCALER_STUCK_AFTER` seconds (default 900, `0` disables) while a worker is
+  up is logged as `STUCK`; `AUTOSCALER_ZOMBIE_RECYCLE=1` also forces a new
+  deployment of that service.
+- Autoscaler CloudWatch metrics (`AUTOSCALER_METRICS=1`,
+  `AUTOSCALER_METRIC_NAMESPACE`): `PendingTasks` and `StuckSeconds` per `Role`,
+  plus an undimensioned `Heartbeat` per tick.
 
 ### Fixed
 

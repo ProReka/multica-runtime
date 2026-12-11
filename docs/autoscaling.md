@@ -42,7 +42,7 @@ stream.
 
 ```dotenv
 AUTOSCALER_PLATFORM=ecs                 # ecs | swarm (see Beyond ECS and Swarm)
-AUTOSCALER_RUNTIMES=[{"daemon_id":"multica-node","service":"multica-node"},{"daemon_id":"multica-php","service":"multica-php"}]
+AUTOSCALER_RUNTIMES=[{"daemon_id":"multica-node","service":"multica-node","spot":false},{"daemon_id":"multica-php","service":"multica-php","spot":true}]
 
 AUTOSCALER_INTERVAL=60                  # seconds between ticks
 AUTOSCALER_SCALEDOWN_COOLDOWN=300       # settle time after a scale-down
@@ -51,6 +51,7 @@ AUTOSCALER_TASK_LIMIT=20                # tasks fetched per agent
 
 # ECS only
 AUTOSCALER_ECS_CLUSTER=multica
+AUTOSCALER_SPOT_FALLBACK_AFTER=180      # seconds; 0 disables Spot fallback (ecs only)
 
 # Stuck detection and metrics (see below)
 AUTOSCALER_STUCK_AFTER=900              # 0 disables
@@ -65,7 +66,8 @@ MULTICA_WORKSPACE=...                   # optional
 ```
 
 `AUTOSCALER_RUNTIMES` may also be a path to a JSON file (`/config/roles.json`),
-which is easier to template than a one-line JSON string.
+which is easier to template than a one-line JSON string. Each role may set
+`spot: true` (default `false`); `spot` is only used by the ECS Spot fallback.
 
 ### Per-role vs legacy
 
@@ -114,6 +116,44 @@ With `AUTOSCALER_ZOMBIE_RECYCLE=1` the autoscaler also forces a new deployment
 of the stuck service (`ecs update-service --force-new-deployment` or
 `docker service update --force`). That interrupts whatever the worker holds and
 does not help when the cause is a stale binding, so it is off by default.
+
+## Spot fallback (ECS)
+
+Some roles run on `FARGATE_SPOT` to save cost. When Spot capacity cannot place a
+task, the service can sit at `desiredCount >= 1` with no `RUNNING` task and only
+`PENDING` tasks (or no tasks at all). Multica task queue stuck detection does not
+see this, because the daemon never came up.
+
+For roles with `spot: true` on `AUTOSCALER_PLATFORM=ecs`, when
+`AUTOSCALER_SPOT_FALLBACK_AFTER > 0` (default 180s) and `desiredCount >= 1` has no
+`RUNNING` task for that long, in either case:
+
+- no tasks exist for the service, or
+- every task is `PENDING` and all pending tasks have been pending longer than the
+  threshold since `createdAt`
+
+the autoscaler switches the service to on-demand and forces a new deployment:
+
+```text
+aws ecs update-service --capacity-provider-strategy capacityProvider=FARGATE,weight=1,base=0 --force-new-deployment
+```
+
+It logs one line:
+
+```text
+[svc] spot fallback: task PENDING 240s on FARGATE_SPOT → FARGATE
+```
+
+Guards: fallback runs only when there is no `RUNNING` task. It does not trigger
+zombie recycle in the same tick. `--dry-run` logs only. Swarm/platforms other than
+ECS ignore this feature.
+
+On scale-down to 0, a `spot: true` role is restored to `FARGATE_SPOT`
+(`capacityProvider=FARGATE_SPOT,weight=1,base=0`) so the next scale-up tries Spot
+again. This also cleans up a leftover fallback after autoscaler restart.
+
+Required IAM actions for Spot fallback: `ecs:UpdateService`, `ecs:ListTasks`,
+`ecs:DescribeTasks` on the runtime services.
 
 ## Metrics (CloudWatch)
 
@@ -186,6 +226,10 @@ The autoscaler task role needs two actions on the runtime services, plus
 The full policy is in
 [`deploy/ecs/autoscaler-iam-policy.json`](https://github.com/ProReka/multica-runtime/blob/main/deploy/ecs/autoscaler-iam-policy.json).
 No static AWS keys: run it as an ECS task with a task role.
+
+For Spot fallback (`spot: true` roles), the task role also needs
+`ecs:ListTasks` and `ecs:DescribeTasks` on the cluster/tasks used by those
+services (in addition to `ecs:UpdateService`).
 
 ### Swarm
 

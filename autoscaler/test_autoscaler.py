@@ -116,6 +116,13 @@ class LoadRuntimesTests(unittest.TestCase):
         )
         self.assertEqual(len(roles or []), 1)
         self.assertEqual(roles[0].daemon_id, "multica-php")  # type: ignore[index]
+        self.assertFalse(roles[0].spot)
+
+    def test_parses_spot_flag(self) -> None:
+        roles = a.load_runtimes(
+            '[{"daemon_id":"multica-php","service":"multica-php","spot":true}]'
+        )
+        self.assertTrue(roles[0].spot)  # type: ignore[index]
 
     def test_parses_a_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,6 +208,309 @@ class LegacyDesiredTests(unittest.TestCase):
     def test_minimum_is_respected(self) -> None:
         os.environ["AUTOSCALER_MIN_WORKERS"] = "2"
         self.assertEqual(a.legacy_desired(0), 2)
+
+class SpotFallbackLogicTests(unittest.TestCase):
+    def test_no_tasks_triggers_when_over_threshold(self) -> None:
+        since, due = a.spot_fallback_blocked(
+            now=1000.0, since=700.0, after=180,
+            no_running=True, has_pending_over=False, no_tasks=True,
+        )
+        self.assertEqual(since, 700.0)
+        self.assertTrue(due)
+
+    def test_pending_over_threshold_triggers(self) -> None:
+        since, due = a.spot_fallback_blocked(
+            now=1000.0, since=700.0, after=180,
+            no_running=True, has_pending_over=True, no_tasks=False,
+        )
+        self.assertTrue(due)
+
+    def test_pending_under_threshold_waits(self) -> None:
+        since, due = a.spot_fallback_blocked(
+            now=800.0, since=700.0, after=180,
+            no_running=True, has_pending_over=True, no_tasks=False,
+        )
+        self.assertEqual(since, 700.0)
+        self.assertFalse(due)
+
+    def test_running_task_clears_window(self) -> None:
+        since, due = a.spot_fallback_blocked(
+            now=1000.0, since=700.0, after=180,
+            no_running=False, has_pending_over=True, no_tasks=False,
+        )
+        self.assertIsNone(since)
+        self.assertFalse(due)
+
+    def test_condition_starts_clock(self) -> None:
+        since, due = a.spot_fallback_blocked(
+            now=1000.0, since=None, after=180,
+            no_running=True, has_pending_over=False, no_tasks=True,
+        )
+        self.assertEqual(since, 1000.0)
+        self.assertFalse(due)
+
+
+class EcsSpotFallbackStateTests(unittest.TestCase):
+    def test_no_tasks(self) -> None:
+        no_running, no_tasks, over, reason = a.ecs_spot_fallback_state([], [], 180)
+        self.assertTrue(no_running)
+        self.assertTrue(no_tasks)
+        self.assertFalse(over)
+        self.assertIn("no tasks", reason)
+
+    def test_all_pending_over(self) -> None:
+        no_running, no_tasks, over, reason = a.ecs_spot_fallback_state(["PENDING", "PENDING"], [200.0, 240.0], 180)
+        self.assertTrue(no_running)
+        self.assertFalse(no_tasks)
+        self.assertTrue(over)
+
+    def test_pending_under(self) -> None:
+        no_running, no_tasks, over, reason = a.ecs_spot_fallback_state(["PENDING"], [30.0], 180)
+        self.assertTrue(no_running)
+        self.assertFalse(over)
+
+    def test_running_blocks(self) -> None:
+        no_running, no_tasks, over, reason = a.ecs_spot_fallback_state(["RUNNING", "PENDING"], [300.0], 180)
+        self.assertFalse(no_running)
+
+
+class RunTickSpotFallbackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._saved = {k: os.environ.get(k) for k in (
+            "AUTOSCALER_PLATFORM", "AUTOSCALER_ECS_CLUSTER", "AUTOSCALER_RUNTIMES",
+            "AUTOSCALER_SPOT_FALLBACK_AFTER",
+        )}
+        os.environ["AUTOSCALER_PLATFORM"] = "ecs"
+        os.environ["AUTOSCALER_ECS_CLUSTER"] = "test-cluster"
+        os.environ["AUTOSCALER_RUNTIMES"] = '[{"daemon_id":"d","service":"svc","spot":true}]'
+        os.environ["AUTOSCALER_SPOT_FALLBACK_AFTER"] = "180"
+
+    def tearDown(self) -> None:
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _settings(self, **kw):
+        base = dict(
+            platform="ecs", interval=60, cooldown=300, grace=120, task_limit=20,
+            dry_run=False, once=False, health_file="/tmp/x", stuck_after=0,
+            zombie_recycle=False, metrics=False, metric_namespace="m",
+            spot_fallback_after=180,
+        )
+        base.update(kw)
+        return a.Settings(**base)
+
+    def _role(self, spot=True):
+        return a.Role("d", "svc", spot=spot)
+
+    def test_no_tasks_over_threshold_falls_back(self) -> None:
+        # No ECS tasks at all, but Multica has pending work (want==1) so service should stay up.
+        settings = self._settings()
+        role = self._role()
+        st = {role.service: a.RoleRuntimeState(current=1, zero_since=None)}
+        calls = []
+        orig_run = a.run
+        orig_time = a.time.time
+        def fake_run(cmd, timeout=a.CLI_TIMEOUT):
+            calls.append(cmd)
+            if cmd[:3] == ["aws","ecs","list-tasks"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"taskArns":[]}', "")
+            if cmd[:3] == ["aws","ecs","describe-services"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"services":[{"desiredCount":1}]}', "")
+            if cmd[:3] == ["aws","ecs","update-service"]:
+                return a.subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return a.subprocess.CompletedProcess(cmd, 0, "", "")
+        a.run = fake_run
+        a.agents_by_runtime = lambda: {"rt1": [{"id": "agent1"}]}
+        a.runtime_id_for_daemon = lambda *_: "rt1"
+        a.agent_task_counts = lambda *_args, **_kw: (1, False, [])
+        try:
+            a.time.time = lambda: 100.0
+            a.run_tick(settings, [role], st)  # starts clock
+            self.assertEqual(st["svc"].spot_fallback_since, 100.0)
+            self.assertFalse(st["svc"].spot_fallback_active)
+            a.time.time = lambda: 400.0
+            a.run_tick(settings, [role], st)  # past threshold
+        finally:
+            a.run = orig_run
+            a.time.time = orig_time
+        updates = [c for c in calls if c[:3] == ["aws","ecs","update-service"] and any("capacityProvider=FARGATE,weight=1" in x for x in c)]
+        self.assertTrue(updates)
+        self.assertTrue(any("--force-new-deployment" in c for c in updates))
+        self.assertTrue(st["svc"].spot_fallback_active)
+
+    def test_pending_over_threshold_falls_back(self) -> None:
+        settings = self._settings()
+        role = self._role()
+        st = {role.service: a.RoleRuntimeState(current=1, zero_since=None, spot_fallback_since=100.0)}
+        calls = []
+        def fake_run(cmd, timeout=a.CLI_TIMEOUT):
+            calls.append(cmd)
+            if cmd[:3] == ["aws","ecs","list-tasks"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"taskArns":["arn:1"]}', "")
+            if cmd[:3] == ["aws","ecs","describe-tasks"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"tasks":[{"lastStatus":"PENDING","createdAt":100}]}', "")
+            if cmd[:3] == ["aws","ecs","describe-services"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"services":[{"desiredCount":1}]}', "")
+            if cmd[:3] == ["aws","ecs","update-service"]:
+                return a.subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return a.subprocess.CompletedProcess(cmd, 0, "", "")
+        orig_run = a.run
+        orig_time = a.time.time
+        a.run = fake_run
+        a.time.time = lambda: 500.0
+        a.agents_by_runtime = lambda: {"rt1":[{"id":"a1"}]}
+        a.runtime_id_for_daemon = lambda *_: "rt1"
+        a.agent_task_counts = lambda *_a, **_k: (1, False, [])
+        try:
+            a.run_tick(settings, [role], st)
+        finally:
+            a.run = orig_run
+            a.time.time = orig_time
+        updates = [c for c in calls if c[:3] == ["aws","ecs","update-service"] and any("capacityProvider=FARGATE,weight=1" in x for x in c)]
+        self.assertTrue(updates)
+
+    def test_pending_under_threshold_no_fallback(self) -> None:
+        settings = self._settings()
+        role = self._role()
+        st = {role.service: a.RoleRuntimeState(current=1, zero_since=None, spot_fallback_since=100.0)}
+        calls = []
+        def fake_run(cmd, timeout=a.CLI_TIMEOUT):
+            calls.append(cmd)
+            if cmd[:3] == ["aws","ecs","list-tasks"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"taskArns":["arn:1"]}', "")
+            if cmd[:3] == ["aws","ecs","describe-tasks"]:
+                # created 50s ago (< 180)
+                return a.subprocess.CompletedProcess(cmd, 0, '{"tasks":[{"lastStatus":"PENDING","createdAt":450}]}', "")
+            if cmd[:3] == ["aws","ecs","describe-services"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"services":[{"desiredCount":1}]}', "")
+            return a.subprocess.CompletedProcess(cmd, 0, "", "")
+        orig_run = a.run
+        orig_time = a.time.time
+        a.run = fake_run
+        a.time.time = lambda: 500.0
+        a.agents_by_runtime = lambda: {"rt1":[{"id":"a1"}]}
+        a.runtime_id_for_daemon = lambda *_: "rt1"
+        a.agent_task_counts = lambda *_a, **_k: (1, False, [])
+        try:
+            a.run_tick(settings, [role], st)
+        finally:
+            a.run = orig_run
+            a.time.time = orig_time
+        updates = [c for c in calls if c[:3] == ["aws","ecs","update-service"]]
+        self.assertEqual(updates, [])
+
+    def test_spot_false_never_fallback(self) -> None:
+        settings = self._settings(cooldown=0, grace=0)
+        role = self._role(spot=False)
+        st = {role.service: a.RoleRuntimeState(current=1, zero_since=0.0, spot_fallback_since=100.0, last_scaledown=0.0)}
+        calls = []
+        def fake_run(cmd, timeout=a.CLI_TIMEOUT):
+            calls.append(cmd)
+            if cmd[:3] == ["aws","ecs","describe-services"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"services":[{"desiredCount":1}]}', "")
+            if cmd[:3] == ["aws","ecs","update-service"]:
+                return a.subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return a.subprocess.CompletedProcess(cmd, 0, "", "")
+        orig_run = a.run
+        orig_time = a.time.time
+        a.run = fake_run
+        a.time.time = lambda: 1000.0
+        a.agents_by_runtime = lambda: {}
+        a.runtime_id_for_daemon = lambda *_: "rt1"
+        try:
+            a.run_tick(settings, [role], st)
+        finally:
+            a.run = orig_run
+            a.time.time = orig_time
+        self.assertFalse(any(c[:3] == ["aws","ecs","list-tasks"] for c in calls))
+        updates = [c for c in calls if c[:3] == ["aws","ecs","update-service"]]
+        # scale-down may happen, but never a capacity-provider change
+        self.assertFalse(any("--capacity-provider-strategy" in c for c in updates))
+
+    def test_fallback_disabled_when_zero(self) -> None:
+        settings = self._settings(spot_fallback_after=0)
+        role = self._role()
+        st = {role.service: a.RoleRuntimeState(current=1, zero_since=0.0, spot_fallback_since=100.0)}
+        calls = []
+        def fake_run(cmd, timeout=a.CLI_TIMEOUT):
+            calls.append(cmd)
+            if cmd[:3] == ["aws","ecs","describe-services"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"services":[{"desiredCount":1}]}', "")
+            return a.subprocess.CompletedProcess(cmd, 0, "", "")
+        orig_run = a.run
+        a.run = fake_run
+        a.agents_by_runtime = lambda: {}
+        a.runtime_id_for_daemon = lambda *_: "rt1"
+        try:
+            a.run_tick(settings, [role], st)
+        finally:
+            a.run = orig_run
+        self.assertFalse(any(c[:3] == ["aws","ecs","list-tasks"] for c in calls))
+
+    def test_scale_down_to_zero_restores_spot(self) -> None:
+        settings = self._settings(cooldown=0, grace=0)
+        role = self._role()
+        st = {role.service: a.RoleRuntimeState(current=1, zero_since=0.0, last_scaledown=0.0)}
+        calls = []
+        def fake_run(cmd, timeout=a.CLI_TIMEOUT):
+            calls.append(cmd)
+            if cmd[:3] == ["aws","ecs","list-tasks"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"taskArns":["arn:1"]}', "")
+            if cmd[:3] == ["aws","ecs","describe-tasks"]:
+                # running task exists -> no fallback; but we want scale-down path
+                return a.subprocess.CompletedProcess(cmd, 0, '{"tasks":[{"lastStatus":"RUNNING","createdAt":100}]}', "")
+            if cmd[:3] == ["aws","ecs","describe-services"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"services":[{"desiredCount":1}]}', "")
+            if cmd[:3] == ["aws","ecs","update-service"]:
+                return a.subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return a.subprocess.CompletedProcess(cmd, 0, "", "")
+        orig_run = a.run
+        orig_time = a.time.time
+        a.run = fake_run
+        a.time.time = lambda: 1000.0
+        a.agents_by_runtime = lambda: {}
+        a.runtime_id_for_daemon = lambda *_: "rt1"
+        try:
+            a.run_tick(settings, [role], st)
+        finally:
+            a.run = orig_run
+            a.time.time = orig_time
+        updates = [c for c in calls if c[:3] == ["aws","ecs","update-service"]]
+        # first update should set FARGATE_SPOT, second scale to 0
+        self.assertTrue(any(any("capacityProvider=FARGATE_SPOT" in x for x in c) for c in updates))
+        self.assertTrue(any("--desired-count" in c and "0" in c for c in updates))
+        spot_idx = next(i for i,c in enumerate(updates) if any("FARGATE_SPOT" in x for x in c))
+        scale_idx = next(i for i,c in enumerate(updates) if "--desired-count" in c)
+        self.assertLess(spot_idx, scale_idx)
+
+    def test_dry_run_does_not_call_update_service(self) -> None:
+        settings = self._settings(dry_run=True, cooldown=0, grace=0)
+        role = self._role()
+        st = {role.service: a.RoleRuntimeState(current=1, zero_since=0.0, last_scaledown=0.0, spot_fallback_since=100.0)}
+        calls = []
+        def fake_run(cmd, timeout=a.CLI_TIMEOUT):
+            calls.append(cmd)
+            if cmd[:3] == ["aws","ecs","list-tasks"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"taskArns":[]}', "")
+            if cmd[:3] == ["aws","ecs","describe-services"]:
+                return a.subprocess.CompletedProcess(cmd, 0, '{"services":[{"desiredCount":1}]}', "")
+            return a.subprocess.CompletedProcess(cmd, 0, "", "")
+        orig_run = a.run
+        orig_time = a.time.time
+        a.run = fake_run
+        a.time.time = lambda: 500.0
+        a.agents_by_runtime = lambda: {}
+        a.runtime_id_for_daemon = lambda *_: "rt1"
+        try:
+            a.run_tick(settings, [role], st)
+        finally:
+            a.run = orig_run
+            a.time.time = orig_time
+        self.assertFalse(any(c[:3] == ["aws","ecs","update-service"] for c in calls))
+
 
 
 if __name__ == "__main__":

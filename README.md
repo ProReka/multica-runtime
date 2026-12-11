@@ -57,7 +57,7 @@ ghcr.io/proreka/multica-runtime:<variant>
 | `python` | Poetry, ruff, mypy, pytest | Python services |
 | `php` | PHP 8.4, Composer, Laravel, MariaDB + PostgreSQL + Redis | Laravel/Symfony |
 | `go` | Go, golangci-lint | Go services |
-| `flutter` | Flutter, Android SDK, JDK 21, Gradle | mobile (amd64) |
+| `flutter` | Flutter (several versions) + FVM, Android SDK, JDK 21, Gradle | mobile (amd64) |
 | `devops` | Terraform, AWS CLI, kubectl, Helm, Docker CLI, Wrangler | infrastructure |
 | `qa` | Playwright + MCP, axe-core, newman, k6, pytest | testing |
 | `design` | ImageMagick, Playwright, Penpot MCP + plugin | UI/design |

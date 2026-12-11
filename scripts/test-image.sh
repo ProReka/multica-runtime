@@ -36,7 +36,7 @@ commands_for() {
         python)     printf '%s\n' poetry ruff mypy pytest ;;
         php)        printf '%s\n' php composer laravel mariadbd psql redis-server ;;
         go)         printf '%s\n' go golangci-lint ;;
-        flutter)    printf '%s\n' flutter dart java sdkmanager ;;
+        flutter)    printf '%s\n' flutter dart fvm switch-flutter java sdkmanager ;;
         devops)     printf '%s\n' terraform aws kubectl helm docker yq wrangler ;;
         qa)         printf '%s\n' playwright newman k6 pytest ;;
         design)     printf '%s\n' convert rsvg-convert gs potrace cwebp Xvfb node ;;
@@ -148,6 +148,38 @@ test_codex() {
     fi
 }
 
+# Every prebaked Flutter SDK answers through the dispatcher, selected by
+# .flutter-version and by .fvmrc.
+test_flutter_versions() {
+    local image="$1" default extra out v
+    default="$(sed -n 's/^FLUTTER_VERSION=//p' versions.env)"
+    extra="$(sed -n 's/^FLUTTER_EXTRA_VERSIONS=//p' versions.env)"
+    out="$(docker run --rm --entrypoint bash -e DEFAULT="$default" -e EXTRA="$extra" "$image" -c '
+        set -e
+        mkdir -p /tmp/f && cd /tmp/f
+        echo "default=$(flutter --version | head -n1 | cut -d" " -f2)"
+        for v in $EXTRA; do
+            echo "$v" > .flutter-version
+            echo "flutter-version=$(flutter --version | head -n1 | cut -d" " -f2)"
+            rm .flutter-version
+            printf "{\"flutter\": \"%s\"}" "$v" > .fvmrc
+            echo "fvmrc=$(flutter --version | head -n1 | cut -d" " -f2)"
+            dart --version >/dev/null 2>&1 && echo "dart=$v"
+            rm .fvmrc
+        done
+    ' 2>&1)" || { fail "flutter versions"; printf '%s\n' "$out" | tail -n 20 | sed 's/^/        /' >&2; return; }
+    grep -qx "default=$default" <<<"$out" || { fail "flutter default $default"; printf '%s\n' "$out" | sed 's/^/        /' >&2; return; }
+    for v in $extra; do
+        if ! grep -qx "flutter-version=$v" <<<"$out" || ! grep -qx "fvmrc=$v" <<<"$out" \
+            || ! grep -qx "dart=$v" <<<"$out"; then
+            fail "flutter $v via .flutter-version/.fvmrc"
+            printf '%s\n' "$out" | sed 's/^/        /' >&2
+            return
+        fi
+    done
+    pass "flutter per-workspace version switch ($default $extra)"
+}
+
 # Variants whose variant-entrypoint has side effects better exercised by their
 # own test (embedded databases, Xvfb/MCP). They still get the binary check.
 skip_entrypoint() {
@@ -171,6 +203,9 @@ for variant in "${VARIANTS[@]}"; do
     fi
     if [ "$variant" = base ]; then
         test_codex "$variant" "$image"
+    fi
+    if [ "$variant" = flutter ]; then
+        test_flutter_versions "$image"
     fi
 done
 

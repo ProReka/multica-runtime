@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resolve the SDK per call from `MULTICA_FLUTTER_VERSION`, `.fvm/flutter_sdk`,
   `.flutter-version` or `.fvmrc`, falling back to the FVM cache for versions
   that are not prebaked.
+- `php` variant: PHP 8.2 and 8.3 next to 8.4 (packages.sury.org), each with its
+  own security floor in `PHP_MIN_VERSIONS`. `php` resolves the version per call
+  from `MULTICA_PHP_VERSION` or the nearest `.php-version`, so projects whose
+  `composer.lock` still pins packages below 8.4 work. New `switch-php` and
+  `db-info` helpers. `PHP_VERSION`/`PHP_MIN_VERSION` are replaced by
+  `PHP_MIN_VERSIONS` and `PHP_DEFAULT`.
 - Autoscaler stuck detection: a role whose unclaimed tasks stay unchanged for
   `AUTOSCALER_STUCK_AFTER` seconds (default 900, `0` disables) while a worker is
   up is logged as `STUCK`; `AUTOSCALER_ZOMBIE_RECYCLE=1` also forces a new

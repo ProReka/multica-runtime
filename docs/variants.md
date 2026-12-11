@@ -11,7 +11,7 @@ ghcr.io/proreka/multica-runtime:<variant>
 | `base` | Node 26 LTS, Python 3, uv/uvx, git/gh, Chromium, build tools | general tasks, scripts, docs | amd64, arm64 |
 | `node` | pnpm, yarn, TypeScript, Playwright, vitest, eslint, prettier | web frontends, Node services | amd64, arm64 |
 | `python` | Poetry, ruff, mypy, pytest | Python services, data work | amd64, arm64 |
-| `php` | PHP 8.4, Composer, Laravel, MariaDB, PostgreSQL, Redis | Laravel/Symfony | amd64, arm64 |
+| `php` | PHP 8.2/8.3/8.4, Composer, Laravel, MariaDB, PostgreSQL, Redis | Laravel/Symfony | amd64, arm64 |
 | `go` | Go, golangci-lint | Go services, CLIs | amd64, arm64 |
 | `flutter` | Flutter (several versions) + FVM, Android SDK, JDK 21, Gradle | mobile and Flutter web | **amd64 only** |
 | `devops` | Terraform, AWS CLI, kubectl, Helm, Docker CLI, Wrangler, yq | infrastructure work | amd64, arm64 |
@@ -49,6 +49,27 @@ does not fail halfway through a task.
 PHP 8.4 with the extensions a Laravel application expects (`pdo_mysql`,
 `pdo_pgsql`, `redis`, `intl`, `gd`, `bcmath`, …), Composer, and the Laravel
 installer.
+
+PHP 8.2, 8.3 and 8.4 are installed side by side (packages.sury.org); 8.4 is the
+default. `php` picks the version on every call, so concurrent tasks in other
+workspaces are unaffected:
+
+1. `MULTICA_PHP_VERSION` (e.g. `8.2`), if set;
+2. the nearest `.php-version` walking up from the current directory;
+3. the image default (`PHP_DEFAULT` in `versions.env`).
+
+Composer and any `#!/usr/bin/env php` script follow the same choice.
+
+```bash
+switch-php              # active version and where it comes from
+switch-php list         # installed versions
+switch-php use 8.2      # write .php-version at the repository root
+php8.3 artisan test     # call one version directly
+db-info                 # connection details for the embedded databases
+```
+
+Each version has its own security floor in `PHP_MIN_VERSIONS`; the build fails
+if apt resolves anything older.
 
 MariaDB, PostgreSQL and Redis run **inside the container** and start before the
 daemon. This is the one variant where a database is part of the runtime:

@@ -17,7 +17,7 @@ fail() { printf 'FAIL  %s\n' "$*" >&2; failures=$((failures + 1)); }
 ok()   { printf 'ok    %s\n' "$*"; }
 
 # Keys consumed by tooling rather than by an ARG.
-META_KEYS=" DEBIAN_RELEASE PHP_VERSION "
+META_KEYS=" DEBIAN_RELEASE "
 # Keys supplied by Docker itself or by the build script.
 BUILTIN_ARGS=" BASE_IMAGE TARGETARCH IMAGE_VERSION "
 

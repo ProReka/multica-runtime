@@ -39,6 +39,7 @@ test-shell: ## Syntax-check and (when installed) shellcheck every shell script
 	@bash scripts/test-opencode-catalogue.sh
 	@bash scripts/test-codex-config.sh
 	@bash scripts/test-flutter-dispatch.sh
+	@bash scripts/test-php-dispatch.sh
 	@$(PYTHON) scripts/test-ci-plan.py
 	@$(PYTHON) scripts/test-ci-release.py
 	@$(PYTHON) scripts/test-checkout-recovery.py

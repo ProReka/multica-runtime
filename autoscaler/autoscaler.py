@@ -100,6 +100,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
 from typing import Any, Iterable
@@ -438,22 +439,36 @@ def metric_data(rows: list[tuple[str, str, str, float]]) -> list[dict[str, Any]]
     return data
 
 
-def spot_fallback_blocked(
+def spot_fallback_decision(
     *,
     now: float,
     since: float | None,
     after: int,
-    no_running: bool,
-    has_pending_over: bool,
-    no_tasks: bool,
-) -> tuple[float | None, bool]:
-    """Track spot-fallback condition window; return (since, due)."""
-    condition = no_running and (no_tasks or has_pending_over)
-    if not condition:
-        return None, False
+    statuses: list[str],
+    pending_ages: list[float],
+) -> tuple[float | None, bool, str]:
+    """Decide Spot fallback; return (new_since, due, reason).
+
+    "No tasks" uses a clock (window since condition first seen).
+    "All tasks PENDING and all pending ages >= after" triggers immediately from
+    task createdAt (covers long-pending tasks and autoscaler restart mid-incident).
+    """
+    upper = [str(s).upper() for s in statuses]
+    no_running = not any(s == "RUNNING" for s in upper)
+    no_tasks = len(upper) == 0
+    all_pending_over = bool(upper) and no_running and len(pending_ages) == len(upper) and all(
+        age >= after for age in pending_ages
+    )
+    if not no_running or (not no_tasks and not all_pending_over):
+        return None, False, ""
+    if all_pending_over:
+        oldest = int(max(pending_ages)) if pending_ages else 0
+        return since, True, f"task PENDING {oldest}s on FARGATE_SPOT"
+    # no tasks: wait for the condition window
     if since is None:
         since = now
-    return since, (now - since) >= after
+    due = (now - since) >= after
+    return since, due, "no tasks"
 
 
 def ecs_task_ages(service: str, cluster: str) -> tuple[list[str], list[float]] | None:
@@ -472,7 +487,6 @@ def ecs_task_ages(service: str, cluster: str) -> tuple[list[str], list[float]] |
         log(f"WARN: ecs list-tasks {service}: non-JSON output")
         return None
     if not task_arns:
-        # also look for stopped? no - RUNNING desired-status returns RUNNING/PENDING tasks.
         return [], []
     described = run(["aws", "ecs", "describe-tasks", "--cluster", cluster, "--tasks", *task_arns])
     if described.returncode != 0:
@@ -501,29 +515,13 @@ def ecs_task_ages(service: str, cluster: str) -> tuple[list[str], list[float]] |
                     ts = ts / 1000.0
                 age = max(0.0, now - ts)
             elif isinstance(created, str):
-                # ISO8601 fallback
                 try:
-                    from datetime import datetime, timezone
                     ts = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
                     age = max(0.0, now - ts)
                 except Exception:
                     age = 0.0
             pending_ages.append(age)
     return statuses, pending_ages
-
-
-def ecs_spot_fallback_state(statuses: list[str], pending_ages: list[float], after: int) -> tuple[bool, bool, bool, str]:
-    """Return (no_running, no_tasks, has_pending_over, reason)."""
-    no_tasks = len(statuses) == 0
-    upper = [s.upper() for s in statuses]
-    no_running = not any(s == "RUNNING" for s in upper)
-    has_pending_over = any(age >= after for age in pending_ages)
-    if no_tasks:
-        reason = "no tasks"
-    else:
-        oldest = int(max(pending_ages)) if pending_ages else 0
-        reason = f"tasks={' '.join(upper) or 'none'} oldest_pending={oldest}s"
-    return no_running, no_tasks, has_pending_over, reason
 
 
 # ---------------------------------------------------------------------------
@@ -552,26 +550,30 @@ def scale_service(settings: Settings, service: str, replicas: int) -> bool:
     return True
 
 
-def set_capacity_provider(settings: Settings, service: str, provider: str, *, force_new_deployment: bool = False) -> bool:
-    """Set ECS service capacity provider strategy (FARGATE or FARGATE_SPOT)."""
-    if settings.dry_run:
-        action = "force-new-deployment " if force_new_deployment else ""
-        log(f"[dry-run] would {action}set {service} capacityProvider={provider}")
-        return True
+def update_ecs_service(settings: Settings, service: str, **kwargs: Any) -> bool:
+    """Low-level ECS update-service wrapper."""
     cluster = env("AUTOSCALER_ECS_CLUSTER") or ""
-    cmd = [
-        "aws", "ecs", "update-service",
-        "--cluster", cluster,
-        "--service", service,
-        "--capacity-provider-strategy", f"capacityProvider={provider},weight=1,base=0",
-    ]
-    if force_new_deployment:
+    cmd = ["aws", "ecs", "update-service", "--cluster", cluster, "--service", service]
+    if "desired_count" in kwargs and kwargs["desired_count"] is not None:
+        cmd += ["--desired-count", str(int(kwargs["desired_count"]))]
+    if "capacity_provider" in kwargs and kwargs["capacity_provider"]:
+        provider = str(kwargs["capacity_provider"])
+        cmd += ["--capacity-provider-strategy", f"capacityProvider={provider},weight=1,base=0"]
+    if kwargs.get("force_new_deployment"):
         cmd.append("--force-new-deployment")
+    if settings.dry_run:
+        log(f"[dry-run] would run: {' '.join(cmd)}")
+        return True
     result = run(cmd)
     if result.returncode != 0:
-        log(f"WARN: ecs update-service capacity {service}={provider} failed: {result.stderr.strip()}")
+        log(f"WARN: ecs update-service {service} failed: {result.stderr.strip()}")
         return False
     return True
+
+
+def set_capacity_provider(settings: Settings, service: str, provider: str, *, force_new_deployment: bool = False) -> bool:
+    """Set ECS service capacity provider strategy (FARGATE or FARGATE_SPOT)."""
+    return update_ecs_service(settings, service, capacity_provider=provider, force_new_deployment=force_new_deployment)
 
 
 def recycle_service(settings: Settings, service: str) -> bool:
@@ -613,6 +615,12 @@ def publish_metrics(settings: Settings, rows: list[tuple[str, str, str, float]])
 
 def live_replicas(settings: Settings, service: str) -> int | None:
     """Read the service's current desired count; None when unreadable."""
+    desired, _ = live_service_state(settings, service)
+    return desired
+
+
+def live_service_state(settings: Settings, service: str) -> tuple[int | None, str | None]:
+    """Return (desiredCount, primary capacity provider) or (None, None)."""
     if settings.platform == "ecs":
         cluster = env("AUTOSCALER_ECS_CLUSTER") or ""
         result = run([
@@ -621,17 +629,25 @@ def live_replicas(settings: Settings, service: str) -> int | None:
         ])
         if result.returncode != 0:
             log(f"WARN: ecs describe-services {service} failed: {result.stderr.strip()}")
-            return None
+            return None, None
         try:
             data = json.loads(result.stdout or "null")
             services = (data or {}).get("services") if isinstance(data, dict) else None
             if not services:
                 log(f"WARN: ecs describe-services {service}: service not found")
-                return None
-            return int(services[0].get("desiredCount"))
+                return None, None
+            svc = services[0]
+            desired = int(svc.get("desiredCount"))
+            provider = None
+            strategy = svc.get("capacityProviderStrategy") or []
+            if isinstance(strategy, list) and strategy:
+                first = strategy[0]
+                if isinstance(first, dict):
+                    provider = str(first.get("capacityProvider") or "") or None
+            return desired, provider
         except (json.JSONDecodeError, TypeError, ValueError):
             log(f"WARN: ecs describe-services {service}: unusable output")
-            return None
+            return None, None
 
     result = run([
         "docker", "service", "inspect",
@@ -639,12 +655,12 @@ def live_replicas(settings: Settings, service: str) -> int | None:
     ])
     if result.returncode != 0:
         log(f"WARN: swarm inspect {service} failed: {result.stderr.strip()}")
-        return None
+        return None, None
     try:
-        return int((result.stdout or "").strip())
+        return int((result.stdout or "").strip()), None
     except (TypeError, ValueError):
         log(f"WARN: swarm inspect {service}: bad replica count")
-        return None
+        return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -724,7 +740,7 @@ def run_tick(
         pending, running, unclaimed = role_state(role, by_runtime, settings.task_limit)
         want = wanted_replicas(pending)
 
-        live = live_replicas(settings, service)
+        live, capacity_provider = live_service_state(settings, service)
         if live is not None:
             role_state_entry.current = live
         current = role_state_entry.current
@@ -744,33 +760,31 @@ def run_tick(
         rows.append((service, "StuckSeconds", "Seconds", stuck_for))
 
         fallback_triggered = False
-        if (
+        fallback_eligible = (
             settings.platform == "ecs"
             and role.spot
             and settings.spot_fallback_after > 0
             and current >= 1
             and want >= 1
-        ):
-            ages = ecs_task_ages(service, env("AUTOSCALER_ECS_CLUSTER") or "")
-            if ages is not None:
-                statuses, pending_ages = ages
-                no_running, no_tasks, has_pending_over, reason = ecs_spot_fallback_state(
-                    statuses, pending_ages, settings.spot_fallback_after
-                )
-                # "all tasks still PENDING and older than threshold since createdAt"
-                all_pending_over = bool(statuses) and no_running and pending_ages and all(
-                    a >= settings.spot_fallback_after for a in pending_ages
-                ) and len(pending_ages) == len(statuses)
-                condition = no_running and (no_tasks or all_pending_over)
-                if not condition:
-                    role_state_entry.spot_fallback_since = None
-                else:
-                    if role_state_entry.spot_fallback_since is None:
-                        role_state_entry.spot_fallback_since = now
-                    elapsed = int(now - role_state_entry.spot_fallback_since)
-                    if elapsed >= settings.spot_fallback_after:
-                        sample = statuses[0] if statuses else "none"
-                        reason_line = "no tasks" if no_tasks else f"task PENDING {max(int(a) for a in pending_ages)}s on FARGATE_SPOT"
+        )
+        if fallback_eligible:
+            # Guard against repeated fallback (including after autoscaler restart).
+            already_on_fargate = capacity_provider == "FARGATE" or role_state_entry.spot_fallback_active
+            if already_on_fargate:
+                role_state_entry.spot_fallback_active = True
+                role_state_entry.spot_fallback_since = None
+            else:
+                ages = ecs_task_ages(service, env("AUTOSCALER_ECS_CLUSTER") or "")
+                if ages is not None:
+                    statuses, pending_ages = ages
+                    role_state_entry.spot_fallback_since, due, reason_line = spot_fallback_decision(
+                        now=now,
+                        since=role_state_entry.spot_fallback_since,
+                        after=settings.spot_fallback_after,
+                        statuses=statuses,
+                        pending_ages=pending_ages,
+                    )
+                    if due:
                         log(f"[{service}] spot fallback: {reason_line} → FARGATE")
                         if set_capacity_provider(settings, service, "FARGATE", force_new_deployment=True):
                             role_state_entry.spot_fallback_active = True
@@ -779,11 +793,10 @@ def run_tick(
                             role_state_entry.stuck_since = None
                             role_state_entry.unclaimed = ""
                             fallback_triggered = True
-            else:
                 # unreadable task state: keep clock as-is, don't guess
-                pass
-        elif not (settings.platform == "ecs" and role.spot and settings.spot_fallback_after > 0):
-            role_state_entry.spot_fallback_since = None
+        else:
+            if not (settings.platform == "ecs" and role.spot and settings.spot_fallback_after > 0):
+                role_state_entry.spot_fallback_since = None
 
         if settings.stuck_after > 0 and stuck_for >= settings.stuck_after:
             count = len(unclaimed.split(","))
@@ -794,7 +807,6 @@ def run_tick(
                 role_state_entry.stuck_since = None
                 role_state_entry.unclaimed = ""
                 role_state_entry.last_scaledown = now
-                recycled_this_tick = True
 
         if pending > 0:
             role_state_entry.zero_since = None
@@ -826,15 +838,26 @@ def run_tick(
                     role_state_entry.zero_since = now
                 continue
 
+        log(f"[{service}] pending={pending} → scale {current} → {want}")
         if want == 0 and settings.platform == "ecs" and role.spot:
-            # restore Spot on scale-down to 0 (also cleans up leftover fallback after restart)
-            if not set_capacity_provider(settings, service, "FARGATE_SPOT", force_new_deployment=False):
-                log(f"[{service}] pending={pending} want=0 < replicas={current} — holding (spot restore failed)")
+            # Restore Spot on scale-down to 0 in one call (ECS rejects capacity-provider
+            # strategy change without force-new-deployment; desired 0 makes force safe).
+            ok = update_ecs_service(
+                settings, service,
+                desired_count=0,
+                capacity_provider="FARGATE_SPOT",
+                force_new_deployment=True,
+            )
+            if not ok:
+                log(f"[{service}] pending={pending} want=0 < replicas={current} — holding (spot restore/scale-down failed)")
                 continue
+            role_state_entry.last_scaledown = now
+            role_state_entry.current = want
+            role_state_entry.scaled += 1
             role_state_entry.spot_fallback_active = False
             role_state_entry.spot_fallback_since = None
+            continue
 
-        log(f"[{service}] pending={pending} → scale {current} → {want}")
         if scale_service(settings, service, want):
             if want < current:
                 role_state_entry.last_scaledown = now

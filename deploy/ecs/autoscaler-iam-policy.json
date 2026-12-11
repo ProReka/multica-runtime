@@ -11,6 +11,27 @@
       "Resource": "arn:aws:ecs:__REGION__:__ACCOUNT_ID__:service/__ECS_CLUSTER__/*"
     },
     {
+      "Sid": "ListServiceTasksForSpotFallback",
+      "Effect": "Allow",
+      "Action": [
+        "ecs:ListTasks"
+      ],
+      "Resource": "arn:aws:ecs:__REGION__:__ACCOUNT_ID__:container-instance/__ECS_CLUSTER__/*",
+      "Condition": {
+        "ArnEquals": {
+          "ecs:cluster": "arn:aws:ecs:__REGION__:__ACCOUNT_ID__:cluster/__ECS_CLUSTER__"
+        }
+      }
+    },
+    {
+      "Sid": "DescribeTasksForSpotFallback",
+      "Effect": "Allow",
+      "Action": [
+        "ecs:DescribeTasks"
+      ],
+      "Resource": "arn:aws:ecs:__REGION__:__ACCOUNT_ID__:task/__ECS_CLUSTER__/*"
+    },
+    {
       "Sid": "PublishAutoscalerMetrics",
       "Effect": "Allow",
       "Action": [

@@ -166,6 +166,23 @@ The entrypoint writes `$CODEX_HOME/config.toml` at container start to configure
 a custom provider pointed at the router's Responses endpoint (`/v1/responses`).
 `check_for_update_on_startup = false` is set to keep image-pinned versions.
 
+## Agent memory (optional)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MULTICA_MEMORY_MCP` | `0` | Register the `memory` MCP server with Claude Code and OpenCode |
+| `MULTICA_MEMORY_DIR` | `$MULTICA_WORKSPACES_ROOT/.memory` | Where notes are stored, one `<agent-id>.jsonl` per agent |
+
+The server gives each agent three tools: `remember(text)`, `recall(query, limit)`
+and `forget(memory_id)`. Notes are keyed by `MULTICA_AGENT_ID`, which the daemon
+sets on every agent process, so an agent sees only its own notes and keeps them
+across tasks, restarts and upgrades. No tool takes an agent id.
+
+This is separation, not isolation: every agent runs as `runner` and can read
+the directory with a shell. Do not enable it where agents must not see each
+other's notes. The server tells agents never to store secrets; review the files
+if that matters to you.
+
 ## Git hosting (optional)
 
 | Variable | Meaning |

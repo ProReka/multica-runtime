@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional per-agent long-term memory (`MULTICA_MEMORY_MCP=1`): a
+  standard-library stdio MCP server with `remember`, `recall` and `forget`,
+  keyed by `MULTICA_AGENT_ID` and stored under `/workspaces/.memory`, registered
+  with Claude Code and OpenCode. Off by default.
 - `flutter` variant: several Flutter SDKs side by side in `/opt/flutter-<ver>`
   (`FLUTTER_VERSION` default plus `FLUTTER_EXTRA_VERSIONS`, now 3.41.9), FVM
   (checksum-verified release binary) and `switch-flutter`. `flutter`/`dart`

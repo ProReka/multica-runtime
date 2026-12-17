@@ -29,6 +29,8 @@ MR_LIB_DIR="${MR_LIB_DIR:-/usr/local/lib/multica}"
 . "${MR_LIB_DIR}/opencode.sh"
 # shellcheck source=lib/codex.sh
 . "${MR_LIB_DIR}/codex.sh"
+# shellcheck source=lib/memory.sh
+. "${MR_LIB_DIR}/memory.sh"
 # shellcheck source=lib/git.sh
 . "${MR_LIB_DIR}/git.sh"
 # shellcheck source=lib/banner.sh
@@ -92,6 +94,7 @@ main() {
     mr_configure_claude
     mr_configure_opencode
     mr_configure_codex
+    mr_configure_memory
     mr_run_hooks
     mr_configure_git
     mr_print_banner

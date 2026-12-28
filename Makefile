@@ -7,7 +7,7 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
-VARIANTS ?= base,node,python,php,go,flutter,devops,qa,design,autoscaler
+VARIANTS ?= base,node,python,php,go,flutter,devops,qa,design,full,autoscaler
 IMAGE_PREFIX ?= multica-runtime
 PYTHON ?= python3
 

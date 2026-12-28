@@ -64,7 +64,7 @@ IMAGE_VERSION="${VERSION:-${SHA:-dev}}"
 NO_CACHE="${NO_CACHE:-0}"
 CACHE_FROM="${CACHE_FROM:-}"
 CACHE_TO="${CACHE_TO:-}"
-VARIANTS="${VARIANTS:-base,node,python,php,go,flutter,devops,qa,design,autoscaler}"
+VARIANTS="${VARIANTS:-base,node,python,php,go,flutter,devops,qa,design,full,autoscaler}"
 
 if [ "$PUSH" = "1" ]; then
     REPO="${REGISTRY}/${IMAGE}"
@@ -91,6 +91,7 @@ context_for() {
         devops)     printf 'images/devops' ;;
         qa)         printf 'images/qa' ;;
         design)     printf 'images/design' ;;
+        full)       printf 'images/full' ;;
         autoscaler) printf 'autoscaler' ;;
         *) return 1 ;;
     esac
